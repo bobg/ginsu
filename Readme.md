@@ -161,7 +161,7 @@ with explanations below.
 | ginsu add-client | -user NAME@gmail.com [-fast] [-privkey PRIVKEYFILE] [-url SERVER]               | Use a Ginsu server to add a message from stdin to the NAME@gmail.com account.      |
 | ginsu add-from   | -user NAME@gmail.com [-fast] [-rate RATE] [-creds CREDSFILE] [-token TOKENFILE] | Add messages from folders named on the command line to the NAME@gmail.com account. |
 | ginsu auth       | [-creds CREDSFILE] [-token TOKENFILE]                                           | Create or update the Ginsu authentication token.                                   |
-| ginsu serve      | [-addr LISTEN] [-dir DIR]                                                       | Start a Ginsu server.                                                              |
+| ginsu serve      | [-addr LISTEN] [-dir DIR] [-smtp HOST:PORT] [-from ADDR] [-url BASEURL]         | Start a Ginsu server.                                                              |
 
 The `-fast` flag means to skip the usual processing (such as spam filtering) when adding a message to Gmail.
 
@@ -193,6 +193,15 @@ It defaults to `localhost:7949`.
 DIR is the path of the directory containing the server config.
 It defaults to `config.d`.
 See details below.
+
+HOST:PORT is the SMTP server address used to send authentication emails.
+It defaults to `localhost:25`.
+
+ADDR is the sender email address for authentication emails.
+It defaults to `noreply@<smtp-host>`.
+
+BASEURL is the external base URL used in authentication links (e.g., `https://emphatic.com`).
+By default it is derived from the incoming HTTP request.
 
 ### Running a Ginsu server
 

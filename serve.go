@@ -14,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/mail"
 	"net/smtp"
 	"net/url"
 	"os"
@@ -32,10 +33,10 @@ import (
 	"golang.org/x/time/rate"
 )
 
-func (maincmd) doServe(ctx context.Context, addr, configdir string, _ []string) error {
+func (maincmd) doServe(ctx context.Context, addr, configdir, smtpAddr, smtpFrom, baseURL string, _ []string) error {
 	outerCtx := ctx
 
-	s, err := newServer(ctx, addr, configdir)
+	s, err := newServer(ctx, addr, configdir, smtpAddr, smtpFrom, baseURL)
 	if err != nil {
 		return errors.Wrap(err, "creating server")
 	}
@@ -60,18 +61,28 @@ func (maincmd) doServe(ctx context.Context, addr, configdir string, _ []string) 
 	return errors.Join(err, listenAndServeErr)
 }
 
-func newServer(ctx context.Context, addr, configdir string) (*server, error) {
-	host := addr
-	if strings.Contains(addr, ":") {
-		var err error
-		host, _, err = net.SplitHostPort(addr)
+func newServer(ctx context.Context, addr, configdir, smtpAddr, smtpFrom, baseURL string) (*server, error) {
+	if smtpAddr == "" {
+		smtpAddr = "localhost:25"
+	}
+	smtpHostName, _, err := net.SplitHostPort(smtpAddr)
+	if err != nil {
+		smtpAddr = net.JoinHostPort(smtpAddr, "25")
+		smtpHostName, _, err = net.SplitHostPort(smtpAddr)
 		if err != nil {
-			return nil, errors.Wrapf(err, "parsing address %s", addr)
+			return nil, errors.Wrapf(err, "parsing SMTP address %s", smtpAddr)
 		}
 	}
 
-	if host == "" {
-		host = "localhost"
+	if smtpFrom == "" {
+		smtpFrom = fmt.Sprintf("noreply@%s", smtpHostName)
+	}
+	fromAddr, err := mail.ParseAddress(smtpFrom)
+	if err != nil {
+		return nil, errors.Wrapf(err, "parsing sender address %s", smtpFrom)
+	}
+	if fromAddr.Name == "" {
+		fromAddr.Name = "Ginsu"
 	}
 
 	mux := http.NewServeMux()
@@ -83,9 +94,11 @@ func newServer(ctx context.Context, addr, configdir string) (*server, error) {
 		configdir: configdir,
 		info:      make(map[string]*userInfo),
 
-		smtpHost: host + ":587",
-		smtpFrom: fmt.Sprintf("Ginsu <noreply@%s>", host),
-		smtpAuth: nil,
+		smtpHost:   smtpAddr,
+		smtpFrom:   fromAddr.Address,
+		fromHeader: fromAddr.String(),
+		smtpAuth:   nil,
+		baseURL:    strings.TrimRight(baseURL, "/"),
 	}
 
 	mux.Handle("POST /add", mid.JSON(s.addHandler))
@@ -100,10 +113,12 @@ func newServer(ctx context.Context, addr, configdir string) (*server, error) {
 
 type server struct {
 	*http.Server
-	configdir string
-	smtpHost  string
-	smtpFrom  string
-	smtpAuth  smtp.Auth
+	configdir  string
+	smtpHost   string
+	smtpFrom   string
+	fromHeader string
+	smtpAuth   smtp.Auth
+	baseURL    string
 
 	mu   sync.Mutex // protects the following
 	info map[string]*userInfo
@@ -314,12 +329,26 @@ func (s *server) auth2Handler(w http.ResponseWriter, req *http.Request) error {
 		"token": []string{tokenStr},
 	}
 
+	baseURL := s.baseURL
+	if baseURL == "" {
+		scheme := "http"
+		if req.TLS != nil || strings.EqualFold(req.Header.Get("X-Forwarded-Proto"), "https") {
+			scheme = "https"
+		}
+		host := req.Host
+		if host == "" {
+			host = s.Addr
+		}
+		baseURL = fmt.Sprintf("%s://%s", scheme, host)
+	}
+
 	type tmplData struct {
-		Addr, Link string
+		From, Addr, Link string
 	}
 	data := tmplData{
+		From: s.fromHeader,
 		Addr: addr,
-		Link: fmt.Sprintf("https://%s/auth3?%s", s.Addr, v.Encode()),
+		Link: fmt.Sprintf("%s/auth3?%s", baseURL, v.Encode()),
 	}
 
 	log.Printf("Sending link message with addr %s, link %s", data.Addr, data.Link)
@@ -329,7 +358,8 @@ func (s *server) auth2Handler(w http.ResponseWriter, req *http.Request) error {
 		log.Printf("Error executing auth mail template: %s", err)
 		return nil
 	}
-	authMail := buf.Bytes()
+	authMail := bytes.ReplaceAll(buf.Bytes(), []byte("\r\n"), []byte("\n"))
+	authMail = bytes.ReplaceAll(authMail, []byte("\n"), []byte("\r\n"))
 
 	if err := smtp.SendMail(s.smtpHost, s.smtpAuth, s.smtpFrom, []string{addr}, authMail); err != nil {
 		log.Printf("Error sending auth mail to %s: %s", addr, err)

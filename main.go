@@ -58,6 +58,9 @@ func (c maincmd) Subcmds() subcmd.Map {
 		"serve", c.doServe, "run as server", subcmd.Params(
 			"-addr", subcmd.String, ":7949", "address to listen on",
 			"-dir", subcmd.String, "config.d", "configuration directory",
+			"-smtp", subcmd.String, "localhost:25", "SMTP server address (host:port)",
+			"-from", subcmd.String, "", "sender email address (default noreply@<smtp-host>)",
+			"-url", subcmd.String, "", "external base URL for auth links (default derived from request)",
 		),
 	)
 }
