@@ -7,7 +7,7 @@ require (
 	github.com/bobg/errors v1.4.0
 	github.com/bobg/folder/v3 v3.0.7
 	github.com/bobg/mid v1.9.2
-	github.com/bobg/oauther/v5 v5.1.1
+	github.com/bobg/oauther/v5 v5.2.0
 	github.com/bobg/subcmd/v2 v2.4.0
 	golang.org/x/time v0.16.0
 	google.golang.org/api v0.319.0
