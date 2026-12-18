@@ -111,13 +111,16 @@ func (maincmd) doAddFrom(ctx context.Context, fast bool, rateDur time.Duration, 
 }
 
 func newController(ctx context.Context, fast bool, lim rate.Limit, credsfile, tokenfile, user string) (*controller, error) {
-	if user == "" {
-		return nil, fmt.Errorf("must supply a username with -user")
-	}
-
 	oauthClient, err := authenticate(ctx, credsfile, tokenfile)
 	if err != nil {
 		return nil, errors.Wrap(err, "authenticating")
+	}
+	return newControllerWithClient(ctx, fast, lim, oauthClient, user)
+}
+
+func newControllerWithClient(ctx context.Context, fast bool, lim rate.Limit, oauthClient *http.Client, user string) (*controller, error) {
+	if user == "" {
+		return nil, fmt.Errorf("must supply a username with -user")
 	}
 
 	svc, err := gmail.NewService(ctx, option.WithHTTPClient(oauthClient))
