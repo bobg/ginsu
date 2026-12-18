@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"embed"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -30,6 +31,7 @@ import (
 	"github.com/bobg/basexx/v2"
 	"github.com/bobg/errors"
 	"github.com/bobg/mid"
+	"golang.org/x/oauth2"
 	"golang.org/x/time/rate"
 )
 
@@ -93,6 +95,7 @@ func newServer(ctx context.Context, addr, configdir, smtpAddr, smtpFrom, baseURL
 		},
 		configdir: configdir,
 		info:      make(map[string]*userInfo),
+		pending:   make(map[string]pendingOAuth),
 
 		smtpHost:   smtpAddr,
 		smtpFrom:   fromAddr.Address,
@@ -106,6 +109,7 @@ func newServer(ctx context.Context, addr, configdir, smtpAddr, smtpFrom, baseURL
 	mux.Handle("/auth", http.HandlerFunc(authHandler))
 	mux.Handle("/auth2", mid.Err(s.auth2Handler))
 	mux.Handle("/auth3", mid.Err(s.auth3Handler))
+	mux.Handle("/auth4", mid.Err(s.auth4Handler))
 	mux.Handle("/healthz", mid.Err(s.healthzHandler))
 
 	return s, nil
@@ -120,8 +124,48 @@ type server struct {
 	smtpAuth   smtp.Auth
 	baseURL    string
 
-	mu   sync.Mutex // protects the following
-	info map[string]*userInfo
+	mu      sync.Mutex // protects the following
+	info    map[string]*userInfo
+	pending map[string]pendingOAuth
+}
+
+type pendingOAuth struct {
+	addr       string
+	verifier   string
+	redirect   string
+	vtokenFile string
+	expiresAt  time.Time
+}
+
+func validUserAddr(addr string) bool {
+	return addr != "" && addr != "." && addr != ".." && filepath.Base(addr) == addr && !strings.ContainsAny(addr, "/\\")
+}
+
+func (s *server) credsFile(user string) string {
+	perUser := filepath.Join(s.configdir, user, "creds.json")
+	if _, err := os.Stat(perUser); err == nil {
+		return perUser
+	}
+	shared := filepath.Join(s.configdir, "creds.json")
+	if _, err := os.Stat(shared); err == nil {
+		return shared
+	}
+	return perUser
+}
+
+func (s *server) requestBaseURL(req *http.Request) string {
+	if s.baseURL != "" {
+		return s.baseURL
+	}
+	scheme := "http"
+	if req.TLS != nil || strings.EqualFold(req.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	host := req.Host
+	if host == "" {
+		host = s.Addr
+	}
+	return fmt.Sprintf("%s://%s", scheme, host)
 }
 
 type userInfo struct {
@@ -180,11 +224,16 @@ func (s *server) addHandler(ctx context.Context, addReq *addRequest) (_ *addResp
 	}
 
 	var (
-		credsfile = filepath.Join(s.configdir, addReq.User, "creds.json")
+		credsfile = s.credsFile(addReq.User)
 		tokenfile = filepath.Join(s.configdir, addReq.User, "token.json")
 	)
 
-	con, err := newController(ctx, addReq.Fast, rate.Inf, credsfile, tokenfile, addReq.User)
+	oauthClient, err := authenticateNonInteractive(ctx, credsfile, tokenfile)
+	if err != nil {
+		return nil, errors.Wrap(err, "authenticating")
+	}
+
+	con, err := newControllerWithClient(ctx, addReq.Fast, rate.Inf, oauthClient, addReq.User)
 	if err != nil {
 		return nil, errors.Wrap(err, "creating controller")
 	}
@@ -241,7 +290,7 @@ func (s *server) auth2Handler(w http.ResponseWriter, req *http.Request) error {
 	addr := req.FormValue("addr")
 	addr = strings.TrimSpace(addr)
 	addr = strings.ToLower(addr)
-	if addr == "" {
+	if !validUserAddr(addr) {
 		return mid.CodeErr{C: http.StatusBadRequest}
 	}
 
@@ -329,18 +378,7 @@ func (s *server) auth2Handler(w http.ResponseWriter, req *http.Request) error {
 		"token": []string{tokenStr},
 	}
 
-	baseURL := s.baseURL
-	if baseURL == "" {
-		scheme := "http"
-		if req.TLS != nil || strings.EqualFold(req.Header.Get("X-Forwarded-Proto"), "https") {
-			scheme = "https"
-		}
-		host := req.Host
-		if host == "" {
-			host = s.Addr
-		}
-		baseURL = fmt.Sprintf("%s://%s", scheme, host)
-	}
+	baseURL := s.requestBaseURL(req)
 
 	type tmplData struct {
 		From, Addr, Link string
@@ -375,7 +413,8 @@ const (
 	secretBytes    = 32
 	nonceBytes     = 15 // to make base64 encoding come out nicely
 	expDur         = time.Hour
-	authHysteresis = 5 * time.Minute // how long to wait before re-issuing a vtoken
+	authHysteresis = 5 * time.Minute  // how long to wait before re-issuing a vtoken
+	oauthStateTTL  = 10 * time.Minute // how long a pending OAuth state stays valid
 )
 
 // TODO: we only need to store the secret
@@ -392,6 +431,11 @@ func (s *server) auth3Handler(w http.ResponseWriter, req *http.Request) error {
 		nonceStr   = req.FormValue("nonce")
 		tokenStr   = req.FormValue("token")
 	)
+
+	addr = strings.ToLower(strings.TrimSpace(addr))
+	if !validUserAddr(addr) {
+		return mid.CodeErr{C: http.StatusBadRequest}
+	}
 
 	expSecs, err := strconv.ParseInt(expSecsStr, 10, 64)
 	if err != nil {
@@ -449,17 +493,112 @@ func (s *server) auth3Handler(w http.ResponseWriter, req *http.Request) error {
 	}
 
 	var (
-		credsfile = filepath.Join(s.configdir, addr, "creds.json")
+		credsfile = s.credsFile(addr)
 		tokenfile = filepath.Join(s.configdir, addr, "token.json")
 		ctx       = req.Context()
 	)
 
-	if _, err := authenticate(ctx, credsfile, tokenfile); err != nil {
-		return errors.Wrap(err, "authenticating")
+	credsBytes, err := os.ReadFile(credsfile)
+	if err != nil {
+		return errors.Wrapf(err, "reading credentials file %s", credsfile)
+	}
+
+	if s.baseURL == "" && !isWebCreds(credsBytes) {
+		if _, err := authenticate(ctx, credsfile, tokenfile); err != nil {
+			return errors.Wrap(err, "authenticating")
+		}
+		if err := os.Remove(vtokenFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("Error removing vtoken file %s: %s", vtokenFile, err)
+		}
+		http.ServeFileFS(w, req, templates, "templates/auth3.html")
+		return nil
+	}
+
+	conf, err := oauthConfigFromBytes(credsBytes)
+	if err != nil {
+		return errors.Wrap(err, "parsing credentials")
+	}
+	conf.RedirectURL = s.requestBaseURL(req) + "/auth4"
+
+	var stateBytes [32]byte
+	if _, err := rand.Read(stateBytes[:]); err != nil {
+		return errors.Wrap(err, "generating OAuth state")
+	}
+	state := base64.RawURLEncoding.EncodeToString(stateBytes[:])
+	verifier := oauth2.GenerateVerifier()
+
+	now := time.Now()
+	s.mu.Lock()
+	for k, p := range s.pending {
+		if now.After(p.expiresAt) {
+			delete(s.pending, k)
+		}
+	}
+	s.pending[state] = pendingOAuth{
+		addr:       addr,
+		verifier:   verifier,
+		redirect:   conf.RedirectURL,
+		vtokenFile: vtokenFile,
+		expiresAt:  now.Add(oauthStateTTL),
+	}
+	s.mu.Unlock()
+
+	authURL := conf.AuthCodeURL(
+		state,
+		oauth2.AccessTypeOffline,
+		oauth2.ApprovalForce,
+		oauth2.S256ChallengeOption(verifier),
+		oauth2.SetAuthURLParam("login_hint", addr),
+	)
+	http.Redirect(w, req, authURL, http.StatusFound)
+	return nil
+}
+
+func (s *server) auth4Handler(w http.ResponseWriter, req *http.Request) error {
+	state := req.FormValue("state")
+	if errParam := req.FormValue("error"); errParam != "" {
+		if state != "" {
+			s.mu.Lock()
+			delete(s.pending, state)
+			s.mu.Unlock()
+		}
+		return mid.CodeErr{C: http.StatusForbidden, Err: fmt.Errorf("OAuth error: %s", errParam)}
+	}
+
+	code := req.FormValue("code")
+	if state == "" || code == "" {
+		return mid.CodeErr{C: http.StatusBadRequest, Err: errors.New("missing state or code")}
+	}
+
+	s.mu.Lock()
+	pending, ok := s.pending[state]
+	delete(s.pending, state)
+	s.mu.Unlock()
+
+	if !ok || time.Now().After(pending.expiresAt) {
+		return mid.CodeErr{C: http.StatusForbidden, Err: errors.New("invalid or expired OAuth state")}
+	}
+
+	conf, err := oauthConfigFromFile(s.credsFile(pending.addr))
+	if err != nil {
+		return errors.Wrap(err, "loading credentials")
+	}
+	conf.RedirectURL = pending.redirect
+
+	tok, err := conf.Exchange(req.Context(), code, oauth2.VerifierOption(pending.verifier))
+	if err != nil {
+		return errors.Wrap(err, "exchanging authorization code")
+	}
+
+	tokenfile := filepath.Join(s.configdir, pending.addr, "token.json")
+	if err := writeTokenFile(tokenfile, tok); err != nil {
+		return errors.Wrap(err, "writing token file")
+	}
+	if err := os.Remove(pending.vtokenFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("Error removing vtoken file %s: %s", pending.vtokenFile, err)
 	}
 
 	http.ServeFileFS(w, req, templates, "templates/auth3.html")
-
 	return nil
 }
 
